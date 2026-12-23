@@ -1,74 +1,86 @@
 package ironherb;
 
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
+import static ironherb.Planner.*;
+
+import java.util.*;
 
 final class Stores {
-    static final Set<Integer> SEEDS = new HashSet<>();
-    static final Set<Integer> TRACKED = new HashSet<>();
+    static final Set<Integer> TRACKED = new HashSet<>(), SEEDS = new HashSet<>();
+
     static {
-        for (Planner.Crop c : Planner.CROPS) {
+        for (Crop c : CROPS) {
             SEEDS.add(c.seed);
-            TRACKED.addAll(Set.of(c.seed, c.grimy, c.clean, c.unf, c.ingredient));
+            TRACKED.addAll(Arrays.asList(c.seed, c.grimy, c.clean, c.unf, c.ingredient));
             for (int id : c.ids) TRACKED.add(id);
         }
+        TRACKED.remove(0);
+        for (int id : STAMINA) TRACKED.add(id);
+        // Limpwurt, snape grass and whiteberry seeds.
+        TRACKED.addAll(Arrays.asList(5100, 22879, 5105));
+        SEEDS.addAll(Arrays.asList(5100, 22879, 5105));
     }
-
-    Map<Integer,Integer> bank, vault, box;
-    Map<Integer,Integer> pack = Map.of();
-    boolean cachedVault, uncertainBox;
 
     static int sum(int a, int b) {
-        return (int)Math.min(Integer.MAX_VALUE, (long)a + b);
+        return (int) Math.min(Integer.MAX_VALUE, (long) a + b);
     }
 
-    static void add(Map<Integer,Integer> to, int id, int n, boolean seedsOnly) {
-        if (n > 0 && (seedsOnly ? SEEDS : TRACKED).contains(id))
-            to.merge(id, n, Stores::sum);
+    static void add(Map<Integer, Integer> m, int id, int n, boolean seeds) {
+        if (n > 0 && (seeds ? SEEDS : TRACKED).contains(id)) m.merge(id, n, Stores::sum);
     }
 
-    Map<Integer,Integer> combined() {
+    Map<Integer, Integer> bank, vault, pack = Map.of();
+    long bankAt, vaultAt;
+    boolean bankSeen, vaultSeen;
+
+    Map<Integer, Integer> combined() {
         if (bank == null) return null;
-        Map<Integer,Integer> out = new HashMap<>(bank);
-        pack.forEach((id,n) -> add(out,id,n,false));
-        if (vault != null) vault.forEach((id,n) -> add(out,id,n,true));
-        if (box != null && !uncertainBox) box.forEach((id,n) -> add(out,id,n,true));
+        Map<Integer, Integer> out = new HashMap<>(bank);
+        pack.forEach((id, n) -> add(out, id, n, false));
+        if (vault != null) vault.forEach((id, n) -> add(out, id, n, true));
         return out;
     }
 
-    void replacePack(Map<Integer,Integer> next) {
-        if (box != null && !box.isEmpty()) {
-            for (int seed : box.keySet()) {
-                if (next.getOrDefault(seed,0) > pack.getOrDefault(seed,0)) uncertainBox = true;
-            }
-        }
-        pack = next;
-    }
-
-    String saveVault() {
-        StringBuilder data = new StringBuilder("v1");
-        for (Planner.Crop c : Planner.CROPS)
-            data.append(',').append(vault.getOrDefault(c.seed,0));
+    String encode(boolean seeds) {
+        Map<Integer, Integer> src = seeds ? vault : bank;
+        StringBuilder data = new StringBuilder(Long.toString(seeds ? vaultAt : bankAt));
+        src.forEach((id, n) -> data.append(',').append(id).append('=').append(n));
         return data.toString();
     }
 
-    void restoreVault(String data) {
-        if (data == null || data.length() > 200) return;
-        String[] parts = data.split(",", -1);
-        if (parts.length != Planner.CROPS.length + 1 || !"v1".equals(parts[0])) return;
-        Map<Integer,Integer> next = new HashMap<>();
+    void restore(String value, boolean seeds) {
+        if (value == null || value.length() > 4096) return;
         try {
-            for (int i=0; i<Planner.CROPS.length; i++) {
-                int n = Integer.parseInt(parts[i+1]);
-                if (n < 0) return;
-                add(next, Planner.CROPS[i].seed, n, true);
+            String[] chunks = value.split(",");
+            long when = Long.parseLong(chunks[0]);
+            if (when <= 0) return;
+            Map<Integer, Integer> out = new HashMap<>();
+            for (int i = 1; i < chunks.length; i++) {
+                String[] kv = chunks[i].split("=");
+                if (kv.length != 2) return;
+                add(out, Integer.parseInt(kv[0]), Integer.parseInt(kv[1]), seeds);
             }
-        } catch (NumberFormatException badData) {
-            return;
+            if (seeds) {
+                vault = out;
+                vaultAt = when;
+            } else {
+                bank = out;
+                bankAt = when;
+            }
+        } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {
         }
-        vault = next;
-        cachedVault = true;
+    }
+
+    void migrate(String value) {
+        if (vault != null || value == null || !value.startsWith("v1,") || value.length() > 200)
+            return;
+        String[] chunks = value.split(",");
+        if (chunks.length != 14) return;
+        try {
+            Map<Integer, Integer> next = new HashMap<>();
+            for (int i = 1; i < 14; i++)
+                add(next, CROPS[i - 1].seed, Integer.parseInt(chunks[i]), true);
+            vault = next;
+        } catch (NumberFormatException ignored) {
+        }
     }
 }
