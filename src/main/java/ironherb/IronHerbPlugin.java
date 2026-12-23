@@ -1,13 +1,7 @@
 package ironherb;
 
-import java.awt.BorderLayout;
-import java.awt.Color;
-import java.awt.Graphics2D;
-import java.awt.image.BufferedImage;
-import java.util.HashMap;
-import java.util.Map;
-import javax.inject.Inject;
-import javax.swing.SwingUtilities;
+import static ironherb.Planner.*;
+
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.InventoryID;
@@ -18,85 +12,155 @@ import net.runelite.api.Skill;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
-import net.runelite.api.events.WidgetClosed;
-import net.runelite.api.events.WidgetLoaded;
-import net.runelite.api.widgets.Widget;
+import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.PluginPanel;
 
-@PluginDescriptor(name="Iron Herb", description="Plan herb runs from potion targets and stored supplies")
+import java.awt.BorderLayout;
+import java.util.HashMap;
+import java.util.Map;
+
+import javax.inject.Inject;
+import javax.swing.SwingUtilities;
+
+@PluginDescriptor(
+        name = "Iron Herb",
+        description = "Plan herb runs from available seeds, supplies and priorities")
 public class IronHerbPlugin extends Plugin {
-    private static final int BOX_GROUP = 128;
     private static final String GROUP = "ironherb";
     @Inject private Client client;
+    @Inject private ClientThread thread;
     @Inject private ClientToolbar toolbar;
     @Inject private ConfigManager config;
     private NavigationButton button;
     private Advisor view;
-    private Stores stores = new Stores();
-    private String profile;
-    private boolean boxOpen, dirty;
+    private Stores stores;
+    private Observer observer;
+    private Run run;
+    private Options options;
+    private Stock stock;
+    private volatile String profile;
+    private volatile boolean reloadProfile;
+    private volatile Stores visibleStores;
+    private boolean dirtyBank, dirtyPack, dirtyVault;
     private int farm, herb;
+    private long lastDisplay;
 
-    @Override protected void startUp() {
-        view = new Advisor(config.getConfiguration(GROUP,"options"),
-            value -> config.setConfiguration(GROUP,"options",value));
+    @Override
+    protected void startUp() {
+        view = new Advisor(new Options(), next -> edit(next), () -> edit(null));
         PluginPanel panel = new PluginPanel() {};
         panel.setLayout(new BorderLayout());
         panel.add(view, BorderLayout.NORTH);
-        BufferedImage icon = new BufferedImage(16,16,BufferedImage.TYPE_INT_ARGB);
-        Graphics2D g = icon.createGraphics();
-        g.setColor(new Color(119,225,170));
-        g.fillOval(1,5,7,5);
-        g.fillOval(8,1,7,7);
-        g.drawLine(7,14,9,5);
-        g.dispose();
-        button = NavigationButton.builder().tooltip("Iron Herb").icon(icon).panel(panel).build();
+        button =
+                NavigationButton.builder()
+                        .tooltip("Iron Herb")
+                        .icon(new Art(0).image)
+                        .panel(panel)
+                        .build();
         toolbar.addNavigation(button);
         reset();
     }
 
-    @Override protected void shutDown() {
+    @Override
+    protected void shutDown() {
         toolbar.removeNavigation(button);
         reset();
     }
 
     private void reset() {
-        stores = new Stores();
+        visibleStores = null;
         profile = null;
-        dirty = true;
-        boxOpen = false;
+        stores = new Stores();
+        observer = new Observer();
+        stock = null;
+        run = new Run();
+        dirtyBank = dirtyPack = dirtyVault = true;
         Advisor target = view;
-        SwingUtilities.invokeLater(() -> target.display(null,0,0,0,0));
+        SwingUtilities.invokeLater(() -> target.display(null, 0, 0, new Run(), 0, 0, false, false));
     }
 
-    @Subscribe public void onGameStateChanged(GameStateChanged e) {
+    private void edit(Options next) {
+        String key = profile;
+        Stores source = visibleStores;
+        if (key == null || source == null) return;
+        thread.invokeLater(
+                () -> {
+                    if (reloadProfile
+                            || source != stores
+                            || !key.equals(profile)
+                            || !key.equals(config.getRSProfileKey())) return;
+                    if (next == null) {
+                        run.reset();
+                        config.setRSProfileConfiguration(GROUP, "run11", run.encode());
+                    } else {
+                        options = next;
+                        config.setRSProfileConfiguration(GROUP, "options11", options.encode());
+                    }
+                    publish(System.currentTimeMillis());
+                });
+    }
+
+    private void load(String key, long now) {
+        if (profile != null) reset();
+        stores.restore(config.getRSProfileConfiguration(GROUP, "bank11"), false);
+        stores.restore(config.getRSProfileConfiguration(GROUP, "vault11"), true);
+        stores.migrate(config.getRSProfileConfiguration(GROUP, "vault"));
+        run = Run.decode(config.getRSProfileConfiguration(GROUP, "run11"), now);
+        String saved = config.getRSProfileConfiguration(GROUP, "options11");
+        options = Options.decode(saved);
+        if (saved == null) {
+            String old = config.getConfiguration(GROUP, "options");
+            if (old != null) {
+                String[] parts = old.split(",");
+                if (parts.length >= 4) {
+                    options.tr = "1".equals(parts[3]);
+                    if (parts[0].matches("[1-9]|10")) options.patches = Integer.parseInt(parts[0]);
+                }
+            }
+        }
+        profile = key;
+        Advisor target = view;
+        Options snapshot = options;
+        Stores source = stores;
+        SwingUtilities.invokeLater(
+                () -> {
+                    target.options(snapshot);
+                    visibleStores = source;
+                });
+    }
+
+    @Subscribe
+    public void onProfileChanged(ProfileChanged event) {
+        // RuneLite profiles can change without a RuneScape logout.
+        reloadProfile = true;
+    }
+
+    @Subscribe
+    public void onGameStateChanged(GameStateChanged e) {
         GameState s = e.getGameState();
-        if (s == GameState.LOGIN_SCREEN || s == GameState.HOPPING ||
-            s == GameState.LOGGING_IN || s == GameState.CONNECTION_LOST) reset();
+        if (s == GameState.LOGIN_SCREEN
+                || s == GameState.HOPPING
+                || s == GameState.LOGGING_IN
+                || s == GameState.CONNECTION_LOST) reset();
     }
 
-    @Subscribe public void onItemContainerChanged(ItemContainerChanged e) {
+    @Subscribe
+    public void onItemContainerChanged(ItemContainerChanged e) {
         int id = e.getContainerId();
-        if (id == InventoryID.BANK.getId() || id == InventoryID.INVENTORY.getId()
-            || id == InventoryID.SEED_VAULT.getId()) dirty = true;
+        if (id == InventoryID.BANK.getId()) dirtyBank = true;
+        if (id == InventoryID.INVENTORY.getId()) dirtyPack = true;
+        if (id == InventoryID.SEED_VAULT.getId()) dirtyVault = true;
     }
 
-    @Subscribe public void onWidgetLoaded(WidgetLoaded e) {
-        if (e.getGroupId() == BOX_GROUP) boxOpen = true;
-    }
-
-    @Subscribe public void onWidgetClosed(WidgetClosed e) {
-        if (e.getGroupId() == BOX_GROUP) boxOpen = false;
-    }
-
-    private Map<Integer,Integer> read(ItemContainer items, boolean seedsOnly, boolean notes) {
-        Map<Integer,Integer> result = new HashMap<>();
+    private Map<Integer, Integer> read(ItemContainer items, boolean seedsOnly, boolean notes) {
+        Map<Integer, Integer> result = new HashMap<>();
         for (Item item : items.getItems()) {
             int id = item.getId();
             if (id <= 0 || item.getQuantity() <= 0) continue;
@@ -104,85 +168,90 @@ public class IronHerbPlugin extends Plugin {
                 ItemComposition def = client.getItemDefinition(id);
                 if (def.getNote() != -1) id = def.getLinkedNoteId();
             }
-            Stores.add(result,id,item.getQuantity(),seedsOnly);
+            Stores.add(result, id, item.getQuantity(), seedsOnly);
         }
         return result;
     }
 
-    // Only count visible item widgets. Never infer contents from the box item itself.
-    private void collect(Widget w, Map<Integer,Integer> out) {
-        if (w == null || w.isHidden()) return;
-        int id = w.getItemId();
-        if (Stores.SEEDS.contains(id) && w.getItemQuantity() > 0)
-            out.merge(id,w.getItemQuantity(),Math::max);
-        Widget[] children = w.getChildren();
-        if (children != null) for (Widget child : children) {
-            if (child != null && !child.isHidden() && Stores.SEEDS.contains(child.getItemId())
-                && child.getItemQuantity() > 0)
-                out.merge(child.getItemId(),child.getItemQuantity(),Math::max);
+    private boolean sync(boolean seeds, long now) {
+        ItemContainer items =
+                client.getItemContainer(seeds ? InventoryID.SEED_VAULT : InventoryID.BANK);
+        if (items == null || items.size() == 0) return false;
+        Map<Integer, Integer> next = read(items, seeds, false);
+        if (seeds) {
+            if (stores.vaultSeen && next.equals(stores.vault) && now - stores.vaultAt < 60000)
+                return false;
+            stores.vault = next;
+            stores.vaultSeen = true;
+            stores.vaultAt = now;
+        } else {
+            if (stores.bankSeen && next.equals(stores.bank) && now - stores.bankAt < 60000)
+                return false;
+            stores.bank = next;
+            stores.bankSeen = true;
+            stores.bankAt = now;
         }
+        config.setRSProfileConfiguration(GROUP, seeds ? "vault11" : "bank11", stores.encode(seeds));
+        return true;
     }
 
-    @Subscribe public void onGameTick(GameTick tick) {
+    @Subscribe
+    public void onGameTick(GameTick tick) {
+        if (reloadProfile) {
+            reloadProfile = false;
+            reset();
+        }
         if (client.getGameState() != GameState.LOGGED_IN) return;
         String key = config.getRSProfileKey();
         if (key == null) {
             if (profile != null) reset();
             return;
         }
-        if (!key.equals(profile)) {
-            if (profile != null) reset();
-            profile = key;
-            stores.restoreVault(config.getRSProfileConfiguration(GROUP,"vault"));
-            dirty = true;
-        }
-
+        long now = System.currentTimeMillis();
+        boolean changed = !key.equals(profile);
+        if (changed) load(key, now);
         int f = client.getRealSkillLevel(Skill.FARMING);
         int h = client.getRealSkillLevel(Skill.HERBLORE);
-        boolean change = f != farm || h != herb;
+        changed |= farm != f || herb != h;
         farm = f;
         herb = h;
 
-        // Coalesce bank and inventory transfers before publishing a single total.
-        if (dirty) {
-            dirty = false;
+        // Coalesce all transfers in the same tick before calculating a plan.
+        Stock before = stock;
+        if (dirtyPack) {
             ItemContainer inv = client.getItemContainer(InventoryID.INVENTORY);
-            ItemContainer bank = client.getItemContainer(InventoryID.BANK);
-            ItemContainer vault = client.getItemContainer(InventoryID.SEED_VAULT);
             if (inv != null) {
-                Map<Integer,Integer> next = read(inv,false,true);
-                change |= !next.equals(stores.pack);
-                stores.replacePack(next);
-            }
-            if (bank != null) {
-                Map<Integer,Integer> next = read(bank,false,false);
-                change |= !next.equals(stores.bank);
-                stores.bank = next;
-            }
-            if (vault != null) {
-                Map<Integer,Integer> next = read(vault,true,false);
-                if (!next.equals(stores.vault)) {
-                    stores.vault = next;
-                    config.setRSProfileConfiguration(GROUP,"vault",stores.saveVault());
-                    change = true;
-                }
-                change |= stores.cachedVault;
-                stores.cachedVault = false;
+                Map<Integer, Integer> next = read(inv, false, true);
+                changed |= !next.equals(stores.pack);
+                stores.pack = next;
             }
         }
+        if (dirtyBank) changed |= sync(false, now);
+        if (dirtyVault) changed |= sync(true, now);
+        dirtyBank = dirtyPack = dirtyVault = false;
+        if (changed && stores.bank != null) stock = new Stock(stores.combined());
+        int region =
+                client.getLocalPlayer() == null
+                        ? -1
+                        : client.getLocalPlayer().getWorldLocation().getRegionID();
+        int field = Observer.field(region);
+        int state = field < 0 ? -1 : client.getVarbitValue(field);
+        if (observer.observe(region, state, stores.pack, before, stock, options, farm, now, run)) {
+            config.setRSProfileConfiguration(GROUP, "run11", run.encode());
+            changed = true;
+        }
+        if (changed || now - lastDisplay >= 60000) publish(now);
+    }
 
-        if (boxOpen) {
-            Map<Integer,Integer> next = new HashMap<>();
-            for (int i=0; i<64; i++) collect(client.getWidget(BOX_GROUP,i),next);
-            change |= !next.equals(stores.box) || stores.uncertainBox;
-            stores.box = next;
-            stores.uncertainBox = false;
-        }
-        if (!change) return;
-        Map<Integer,Integer> totals = stores.combined();
-        int vaultState = stores.vault == null ? 0 : stores.cachedVault ? 1 : 2;
-        int boxState = stores.box == null ? 0 : stores.uncertainBox ? 1 : stores.box.isEmpty() ? 2 : 3;
+    private void publish(long now) {
         Advisor target = view;
-        SwingUtilities.invokeLater(() -> target.display(totals,f,h,vaultState,boxState));
+        Run snapshot = Run.decode(run.encode(), now);
+        Stock items = stock;
+        int f = farm, h = herb;
+        long b = stores.bankAt, v = stores.vaultAt;
+        boolean cb = !stores.bankSeen && stores.bank != null,
+                cv = !stores.vaultSeen && stores.vault != null;
+        SwingUtilities.invokeLater(() -> target.display(items, f, h, snapshot, b, v, cb, cv));
+        lastDisplay = now;
     }
 }
