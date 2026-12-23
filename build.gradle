@@ -1,0 +1,21 @@
+plugins { id 'java' }
+repositories {
+    maven { url = uri('https://repo.runelite.net') }
+    mavenCentral()
+}
+def rl = 'net.runelite:client:latest.release'
+dependencies {
+    compileOnly rl
+    testImplementation rl
+    testImplementation 'junit:junit:4.13.2'
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(11)
+}
+tasks.register('runClient', JavaExec) {
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'ironherb.Launch'
+    enableAssertions = true
+}
+
