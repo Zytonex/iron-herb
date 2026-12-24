@@ -14,6 +14,8 @@ final class Stores {
             for (int id : c.ids) TRACKED.add(id);
         }
         TRACKED.remove(0);
+        TRACKED.add(WATER);
+        TRACKED.addAll(RAW.values());
         for (int id : STAMINA) TRACKED.add(id);
         // Limpwurt, snape grass and whiteberry seeds.
         TRACKED.addAll(Arrays.asList(5100, 22879, 5105));

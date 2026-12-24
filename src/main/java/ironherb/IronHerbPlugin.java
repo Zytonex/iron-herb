@@ -12,6 +12,7 @@ import net.runelite.api.Skill;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
@@ -23,6 +24,7 @@ import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.PluginPanel;
 
 import java.awt.BorderLayout;
+import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -43,6 +45,7 @@ public class IronHerbPlugin extends Plugin {
     private Stores stores;
     private Observer observer;
     private Run run;
+    private DoseHistory history;
     private Options options;
     private Stock stock;
     private volatile String profile;
@@ -81,6 +84,7 @@ public class IronHerbPlugin extends Plugin {
         observer = new Observer();
         stock = null;
         run = new Run();
+        history = new DoseHistory();
         dirtyBank = dirtyPack = dirtyVault = true;
         Advisor target = view;
         SwingUtilities.invokeLater(() -> target.display(null, 0, 0, new Run(), 0, 0, false, false));
@@ -98,10 +102,13 @@ public class IronHerbPlugin extends Plugin {
                             || !key.equals(config.getRSProfileKey())) return;
                     if (next == null) {
                         run.reset();
+                        observer = new Observer();
                         config.setRSProfileConfiguration(GROUP, "run11", run.encode());
                     } else {
                         options = next;
-                        config.setRSProfileConfiguration(GROUP, "options11", options.encode());
+                        config.setRSProfileConfiguration(GROUP, "options11", options.legacy());
+                        config.setRSProfileConfiguration(
+                                GROUP, "smart13", Boolean.toString(options.smart));
                     }
                     publish(System.currentTimeMillis());
                 });
@@ -113,8 +120,14 @@ public class IronHerbPlugin extends Plugin {
         stores.restore(config.getRSProfileConfiguration(GROUP, "vault11"), true);
         stores.migrate(config.getRSProfileConfiguration(GROUP, "vault"));
         run = Run.decode(config.getRSProfileConfiguration(GROUP, "run11"), now);
+        run.fields = Fields.decode(config.getRSProfileConfiguration(GROUP, "fields15"), now);
+        history =
+                DoseHistory.decode(
+                        config.getRSProfileConfiguration(GROUP, "doses12"),
+                        LocalDate.now().toEpochDay());
         String saved = config.getRSProfileConfiguration(GROUP, "options11");
         options = Options.decode(saved);
+        options.smart = !"false".equals(config.getRSProfileConfiguration(GROUP, "smart13"));
         if (saved == null) {
             String old = config.getConfiguration(GROUP, "options");
             if (old != null) {
@@ -149,6 +162,18 @@ public class IronHerbPlugin extends Plugin {
                 || s == GameState.HOPPING
                 || s == GameState.LOGGING_IN
                 || s == GameState.CONNECTION_LOST) reset();
+    }
+
+    // Observe only the player's own drink action. Never consume or change a menu event.
+    @Subscribe
+    public void onMenuOptionClicked(MenuOptionClicked e) {
+        if (profile != null
+                && !reloadProfile
+                && !e.isConsumed()
+                && e.isItemOp()
+                && "Drink".equalsIgnoreCase(e.getMenuOption())) {
+            history.drink(e.getItemId());
+        }
     }
 
     @Subscribe
@@ -218,6 +243,7 @@ public class IronHerbPlugin extends Plugin {
 
         // Coalesce all transfers in the same tick before calculating a plan.
         Stock before = stock;
+        Map<Integer, Integer> oldPack = stores.pack;
         if (dirtyPack) {
             ItemContainer inv = client.getItemContainer(InventoryID.INVENTORY);
             if (inv != null) {
@@ -228,25 +254,45 @@ public class IronHerbPlugin extends Plugin {
         }
         if (dirtyBank) changed |= sync(false, now);
         if (dirtyVault) changed |= sync(true, now);
+        long day = LocalDate.now().toEpochDay();
+        boolean newDay = history.visit(day);
+        if (history.observe(oldPack, stores.pack, dirtyBank, day) || newDay) {
+            config.setRSProfileConfiguration(GROUP, "doses12", history.encode(day));
+            changed = true;
+        }
         dirtyBank = dirtyPack = dirtyVault = false;
-        if (changed && stores.bank != null) stock = new Stock(stores.combined());
+        if (changed && stores.bank != null)
+            stock = new Stock(stores.combined(), stores.vault, history.snapshot(day));
         int region =
                 client.getLocalPlayer() == null
                         ? -1
                         : client.getLocalPlayer().getWorldLocation().getRegionID();
         int field = Observer.field(region);
         int state = field < 0 ? -1 : client.getVarbitValue(field);
-        if (observer.observe(region, state, stores.pack, before, stock, options, farm, now, run)) {
+        Stock priorDisplay = observer.displayStock(before);
+        if (observer.observe(
+                region,
+                state,
+                stores.pack,
+                before,
+                stock,
+                options,
+                farm,
+                now,
+                run,
+                client.getSkillExperience(Skill.FARMING))) {
             config.setRSProfileConfiguration(GROUP, "run11", run.encode());
+            config.setRSProfileConfiguration(GROUP, "fields15", run.fields.encode());
             changed = true;
         }
-        if (changed || now - lastDisplay >= 60000) publish(now);
+        if (changed || priorDisplay != observer.displayStock(stock) || now - lastDisplay >= 60000)
+            publish(now);
     }
 
     private void publish(long now) {
         Advisor target = view;
-        Run snapshot = Run.decode(run.encode(), now);
-        Stock items = stock;
+        Run snapshot = run.forDisplay(now);
+        Stock items = observer.displayStock(stock);
         int f = farm, h = herb;
         long b = stores.bankAt, v = stores.vaultAt;
         boolean cb = !stores.bankSeen && stores.bank != null,

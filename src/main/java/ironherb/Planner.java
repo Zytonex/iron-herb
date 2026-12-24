@@ -21,6 +21,9 @@ final class Planner {
     };
     static final int[] START = {32, 75, 39, 46, 53, 68, 82, 89, 96, 25, 4, 11, 18, 103};
     static final int MIN_SHORTAGE = 5;
+    static final int WATER = 227;
+    // One item yields one prepared secondary. Only empty bird nests qualify.
+    static final Map<Integer, Integer> RAW = Map.of(TOAD, 5075, 7, 243, 9, 1973, 11, 237);
 
     static final class Crop {
         final String name, potion, second;
@@ -288,12 +291,18 @@ final class Planner {
 
     static class Options {
         int patches = 8, safe = 0;
-        boolean weighted = true, tr = false;
+        boolean weighted = true, tr = false, smart = true;
         int[] importance = Arrays.stream(CROPS).mapToInt(c -> c.weight).toArray();
         private int[] stockOrder = STOCK_ORDER.clone();
 
         int[] stockRows() {
             return Arrays.stream(stockOrder).filter(i -> importance[i] > 0).toArray();
+        }
+
+        int rank(int i) {
+            if (importance[i] == 0) return 0;
+            if (weighted) return importance[i];
+            return smart ? Math.max(1, CROPS[i].weight) : 1;
         }
 
         void resetRows() {
@@ -318,6 +327,10 @@ final class Planner {
         }
 
         String encode() {
+            return legacy() + (smart ? "" : ",0");
+        }
+
+        String legacy() {
             StringJoiner s = new StringJoiner(",");
             s.add("" + patches).add("" + safe).add(weighted ? "1" : "0").add(tr ? "1" : "0");
             for (int x : importance) s.add("" + x);
@@ -330,6 +343,10 @@ final class Planner {
             if (s == null || s.length() > 150) return o;
             try {
                 int[] a = Arrays.stream(s.split(",")).mapToInt(Integer::parseInt).toArray();
+                if (a.length == 2 * N + 5) {
+                    o.smart = a[a.length - 1] != 0;
+                    a = Arrays.copyOf(a, a.length - 1);
+                }
                 if ((a.length != N + 4 && a.length != 2 * N + 4)
                         || a[0] < 1
                         || a[0] > 10
@@ -361,27 +378,50 @@ final class Planner {
 
     static final class Stock {
         final long[] ot = new long[N], dose = new long[N], secondary = new long[N];
-        final int[] seeds = new int[N];
+        final int[] seeds = new int[N], vaulted = new int[N];
         final long combat;
+        final DoseHistory.Usage usage;
         final Map<Integer, Integer> counts;
 
         Stock(Map<Integer, Integer> items) {
+            this(items, Map.of());
+        }
+
+        Stock(Map<Integer, Integer> items, Map<Integer, Integer> vault) {
+            this(items, vault, new DoseHistory.Usage());
+        }
+
+        Stock(Map<Integer, Integer> items, Map<Integer, Integer> vault, DoseHistory.Usage usage) {
+            this.usage = usage;
             counts = items;
             for (int i = 0; i < N; i++) {
                 Crop c = CROPS[i];
                 seeds[i] = items.getOrDefault(c.seed, 0);
+                vaulted[i] = vault == null ? 0 : Math.min(seeds[i], vault.getOrDefault(c.seed, 0));
                 ot[i] =
                         (long) items.getOrDefault(c.clean, 0)
                                 + items.getOrDefault(c.grimy, 0)
                                 + items.getOrDefault(c.unf, 0);
                 dose[i] = doses(items, c.ids);
-                secondary[i] = items.getOrDefault(c.ingredient, 0);
+                secondary[i] = (long) items.getOrDefault(c.ingredient, 0) + raw(i);
             }
             dose[AVANTOE] += doses(items, STAMINA);
             combat =
                     Math.min(
                             Math.min(dose[IRIT], dose[KWUARM]) / 4,
                             Math.min(dose[CADANTINE] / 4, ot[TORSTOL]));
+        }
+
+        int raw(int i) {
+            return RAW.containsKey(i) ? counts.getOrDefault(RAW.get(i), 0) : 0;
+        }
+
+        long readyDoses(int type) {
+            return doses(counts, DoseHistory.ids(type));
+        }
+
+        int neededFromVault(int i, int goal) {
+            return Math.max(0, Math.min(goal, seeds[i]) - (seeds[i] - vaulted[i]));
         }
 
         double equivalent(int i) {
@@ -391,49 +431,212 @@ final class Planner {
         }
     }
 
+    // A decision explains the first patch allocated to this herb, including earlier allocations.
+    static final class Priority {
+        final double stock, future, usage, reduction;
+
+        Priority(
+                double supply,
+                double lowest,
+                double patchYield,
+                int rank,
+                double weeklyNeed,
+                int allocated,
+                int patches) {
+            this(supply, lowest, patchYield, rank, weeklyNeed, allocated, patches, 0);
+        }
+
+        Priority(
+                double supply,
+                double lowest,
+                double patchYield,
+                int rank,
+                double weeklyNeed,
+                int allocated,
+                int patches,
+                double discount) {
+            double patch = Math.max(1, patchYield);
+            // One patch of smoothing prevents a zero balance from flattening all other scores.
+            double base = 40 * Math.sqrt((lowest + patch) / (supply + patch));
+            reduction = base * discount;
+            stock = base - reduction;
+            // Already planting this herb fulfils some of the long-term investment this run.
+            // The benefit declines smoothly with the share assigned. No fixed patch quotas.
+            future = 35 * rank / 5.0 * patches / (patches + allocated);
+            usage = weeklyNeed == 0 ? 0 : 25 * Math.min(1, weeklyNeed / Math.max(1, supply));
+        }
+
+        double total() {
+            return stock + future + usage;
+        }
+    }
+
     static final class Plan {
+        final Priority[] reasons = new Priority[N];
         final int[] count = new int[N], protectedCount = new int[N];
+        final int[] firstPatch = new int[N];
+        final double[] expected = new double[N];
         final Map<String, Long> shortages = new LinkedHashMap<>();
         final List<Integer> order = new ArrayList<>();
-        int hint = -1;
+        int hint = -1, hintPatch, eligible;
     }
 
     // Plan one patch at a time. Never count planned herbs as items in the bank.
     static Plan plan(Stock s, Options o, int farming, double yield, int[] planted, int slots) {
+        return plan(s, o, farming, yield, planted, slots, planted);
+    }
+
+    // Growing includes any crops planted this run. Only this run's allocations reduce
+    // the long-term priority. Neither figure changes the physical stock or shortages.
+    static Plan plan(
+            Stock s,
+            Options o,
+            int farming,
+            double yield,
+            int[] planted,
+            int slots,
+            int[] growing) {
+        double[] expected = new double[N];
+        for (int i = 0; i < N; i++) expected[i] = growing[i] * yield;
+        return planWithForecast(s, o, farming, yield, planted, slots, expected);
+    }
+
+    static Plan planWithForecast(
+            Stock s,
+            Options o,
+            int farming,
+            double yield,
+            int[] planted,
+            int slots,
+            double[] expected) {
         Plan plan = new Plan();
-        double[] scores = new double[N];
+        double[] supply = new double[N], weeklyNeed = new double[N], discount = new double[N];
         Map<String, Long> needed = new LinkedHashMap<>();
+        Map<String, Double> projected = new HashMap<>();
         for (int i : ORDER) {
             if (o.importance[i] == 0) continue;
             Crop c = CROPS[i];
             plan.order.add(i);
             if (c.ingredient != 0) needed.merge(c.second, s.ot[i], Long::sum);
-            scores[i] = (s.equivalent(i) + planted[i] * yield) / (o.weighted ? o.importance[i] : 1);
+            plan.expected[i] = expected[i];
+            if (c.ingredient != 0)
+                projected.merge(c.second, s.ot[i] + plan.expected[i], Double::sum);
+            supply[i] = s.equivalent(i) + plan.expected[i];
+            weeklyNeed[i] = DoseHistory.DAYS * s.usage.demandPerDay(i) / (i == TORSTOL ? 4 : 3);
         }
-        plan.order.sort(Comparator.comparingDouble(i -> scores[i]));
-        boolean eligibleSeen = false;
+        // Seedless herbs can provide a quiet hint, but never affect a plantable herb's score.
+        plan.order.sort(Comparator.comparingDouble(i -> supply[i] / o.rank(i)));
         for (int i : plan.order) {
             Crop c = CROPS[i];
-            if (c.ingredient != 0 && needed.containsKey(c.second)) {
-                long missing = needed.remove(c.second) - s.secondary[i];
+            if (c.ingredient != 0) {
+                long missing = needed.get(c.second) - s.secondary[i];
                 if (missing >= MIN_SHORTAGE) plan.shortages.put(c.second, missing);
+                double total = projected.get(c.second);
+                if (o.smart && total > s.secondary[i]) {
+                    // Split a shared shortage in proportion to unbrewed stock. Leave two
+                    // runs for future use, then taper only the stock score, by at most 20%.
+                    double backlog =
+                            (total - s.secondary[i]) * (s.ot[i] + plan.expected[i]) / total;
+                    double runs = backlog / (Math.max(1, yield) * o.patches);
+                    discount[i] = Math.min(0.20, Math.max(0, runs - 2) * 0.10);
+                }
             }
-            if (farming < c.farm) continue;
-            if (s.seeds[i] > 0) eligibleSeen = true;
-            else if (!eligibleSeen && plan.hint < 0 && o.importance[i] >= 4) plan.hint = i;
+            if (farming >= c.farm && s.seeds[i] > 0) plan.eligible++;
         }
+        allocate(
+                plan,
+                s.seeds,
+                o,
+                farming,
+                yield,
+                planted,
+                slots,
+                supply.clone(),
+                weeklyNeed,
+                discount);
+        protect(plan.count, plan.protectedCount, o);
+
+        // Replay the exact same allocator, one missing seed at a time. A seed must
+        // actually win a slot. Prefer the earliest slot, then rank, then supply order.
+        int[] seeds = s.seeds.clone();
+        for (int i : plan.order) {
+            if (seeds[i] != 0 || farming < CROPS[i].farm) continue;
+            Plan trial = new Plan();
+            trial.order.addAll(plan.order);
+            seeds[i] = 1;
+            allocate(
+                    trial,
+                    seeds,
+                    o,
+                    farming,
+                    yield,
+                    planted,
+                    slots,
+                    supply.clone(),
+                    weeklyNeed,
+                    discount);
+            seeds[i] = 0;
+            int patch = trial.firstPatch[i];
+            if (patch > 0
+                    && (plan.hint < 0
+                            || patch < plan.hintPatch
+                            || (patch == plan.hintPatch && o.rank(i) > o.rank(plan.hint)))) {
+                plan.hint = i;
+                plan.hintPatch = patch;
+            }
+        }
+        return plan;
+    }
+
+    private static void allocate(
+            Plan plan,
+            int[] seeds,
+            Options o,
+            int farming,
+            double yield,
+            int[] planted,
+            int slots,
+            double[] supply,
+            double[] weeklyNeed,
+            double[] discount) {
         for (int p = 0; p < slots; p++) {
+            double lowest = Double.POSITIVE_INFINITY;
+            for (int i : plan.order)
+                if (farming >= CROPS[i].farm && plan.count[i] < seeds[i])
+                    lowest = Math.min(lowest, supply[i]);
+            if (!Double.isFinite(lowest)) break;
             int best = -1;
+            Priority reason = null;
+            double bestScore = Double.NEGATIVE_INFINITY;
             for (int i : plan.order) {
-                if (farming < CROPS[i].farm || plan.count[i] >= s.seeds[i]) continue;
-                if (best == -1 || scores[i] < scores[best]) best = i;
+                if (farming < CROPS[i].farm || plan.count[i] >= seeds[i]) continue;
+                Priority candidate =
+                        o.smart
+                                ? new Priority(
+                                        supply[i],
+                                        lowest,
+                                        yield,
+                                        o.rank(i),
+                                        weeklyNeed[i],
+                                        planted[i] + plan.count[i],
+                                        o.patches,
+                                        discount[i])
+                                : null;
+                double score = o.smart ? candidate.total() : -supply[i] / o.rank(i);
+                if (score > bestScore) {
+                    best = i;
+                    bestScore = score;
+                    reason = candidate;
+                }
             }
             if (best < 0) break;
+            if (plan.count[best] == 0) {
+                plan.firstPatch[best] = p + 1;
+                plan.reasons[best] = reason;
+            }
             plan.count[best]++;
-            scores[best] += yield / (o.weighted ? o.importance[best] : 1);
+            supply[best] += yield;
         }
-        protect(plan.count, plan.protectedCount, o);
-        return plan;
     }
 
     static void protect(int[] counts, int[] safe, Options o) {
@@ -441,7 +644,7 @@ final class Planner {
         List<Integer> sorted = new ArrayList<>();
         for (int i : ORDER) if (counts[i] > 0) sorted.add(i);
         sorted.sort(
-                Comparator.comparingInt((Integer i) -> o.importance[i])
+                Comparator.comparingInt((Integer i) -> o.smart ? o.rank(i) : o.importance[i])
                         .reversed()
                         .thenComparingInt(i -> -CROPS[i].farm));
         for (int i : sorted) {

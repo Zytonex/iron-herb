@@ -32,7 +32,8 @@ public final class StoreChecks {
                     new Options(),
                     90,
                     1000 + k * 150L,
-                    r);
+                    r,
+                    -1);
             before = after;
         }
         return r;
@@ -112,7 +113,7 @@ public final class StoreChecks {
         check(simulate(a, 3, 8, 0, a, 32, 7, 0, a, 32, 7, 0).progress() == 1);
         check(simulate(a, 3, 8, 0, a, 3, 7, 0, a, 32, 7, 0).progress() == 1);
         check(simulate(a, 3, 8, 0, a, 32, 8, 0, a, 32, 7, 0).progress() == 1);
-        check(simulate(a, 3, 8, 0, a, 3, 7, 0, a, 3, 7, 0, a, 32, 7, 0).progress() == 0);
+        check(simulate(a, 3, 8, 0, a, 3, 7, 0, a, 3, 7, 0, a, 32, 7, 0).progress() == 1);
         check(simulate(a, 3, 8, 0, a, 32, 8, 0, a, 32, 8, 0).progress() == 0);
         check(simulate(a, 3, 8, 0, a, 75, 7, 0).progress() == 0);
         check(simulate(a, 3, 8, 0, b, 32, 7, 0).progress() == 0);

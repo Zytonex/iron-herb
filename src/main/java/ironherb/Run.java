@@ -10,6 +10,30 @@ final class Run {
     long last, runs, harvested, herbs, dead;
     int total;
 
+    // Keep the explanation alongside the locked allocation for this session only.
+    static final class Decision {
+        final Stock stock;
+        final Options options;
+        final Plan plan;
+
+        Decision(Stock stock, Options options, Plan plan) {
+            this.stock = stock;
+            this.options = Options.decode(options.encode());
+            this.plan = plan;
+        }
+    }
+
+    Decision decision;
+    Fields fields = new Fields();
+
+    Run forDisplay(long now) {
+        Run copy = decode(encode(), now);
+        copy.fields = fields.copy();
+        copy.fields.expire(now);
+        if (copy.active()) copy.decision = decision;
+        return copy;
+    }
+
     int progress() {
         return Arrays.stream(done).sum();
     }
@@ -27,6 +51,7 @@ final class Run {
     }
 
     void reset() {
+        decision = null;
         last = 0;
         total = 0;
         Arrays.fill(goal, 0);
@@ -42,13 +67,32 @@ final class Run {
     }
 
     void plant(int i, Stock before, Stock after, Options o, int farm, long now) {
+        plant(i, before, after, o, farm, now, -1);
+    }
+
+    Plan preview(Stock stock, Options o, int farm) {
+        return calculate(stock, o, farm, new int[N], o.patches);
+    }
+
+    private Plan calculate(Stock stock, Options o, int farm, int[] planted, int slots) {
+        double perPatch = estimate(farm);
+        return planWithForecast(
+                stock, o, farm, perPatch, planted, slots, fields.expected(perPatch, planted));
+    }
+
+    void plant(int i, Stock before, Stock after, Options o, int farm, long now, int patch) {
         expire(now);
+        fields.expire(now);
+        // The client can go from mature to newly planted without an empty tick.
+        fields.clear(patch);
         if (!active()) {
             total = o.patches;
-            goal = plan(before, o, farm, estimate(farm), done, total).count;
+            decision = new Decision(before, o, preview(before, o, farm));
+            goal = decision.plan.count.clone();
         }
         last = now;
         done[i]++;
+        fields.plant(patch, i, now);
         int remaining = total - progress();
         if (remaining == 0) {
             runs++;
@@ -56,7 +100,8 @@ final class Run {
             return;
         }
         if (done[i] > goal[i]) {
-            int[] tail = plan(after, o, farm, estimate(farm), done, remaining).count;
+            decision = new Decision(after, o, calculate(after, o, farm, done, remaining));
+            int[] tail = decision.plan.count;
             for (int k = 0; k < N; k++) goal[k] = done[k] + tail[k];
         }
         // If fewer seeds were available, finish the short run after its last planting.
