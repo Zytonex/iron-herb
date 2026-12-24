@@ -28,6 +28,7 @@ final class Advisor extends JPanel {
     private Stock stock;
     private long bankAt, vaultAt;
     private boolean cachedBank, cachedVault, stats;
+    private boolean showDoses, showBrewing;
     private final int[] remembered = new int[N];
     private final Font type = new Font("Dialog", Font.PLAIN, 12);
 
@@ -37,23 +38,27 @@ final class Advisor extends JPanel {
         setLayout(null);
         setBackground(BG);
         options(options);
-        addMouseListener(
-                new MouseAdapter() {
-                    @Override
-                    public void mousePressed(MouseEvent e) {
-                        popup(e);
-                    }
+        addMouseListener(popupListener());
+    }
 
-                    @Override
-                    public void mouseReleased(MouseEvent e) {
-                        popup(e);
-                    }
-                });
+    private MouseAdapter popupListener() {
+        return new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                popup(e);
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                popup(e);
+            }
+        };
     }
 
     void options(Options next) {
         o = Options.decode(next.encode());
-        for (int i = 0; i < N; i++) remembered[i] = Math.max(1, o.importance[i]);
+        for (int i = 0; i < N; i++)
+            remembered[i] = o.importance[i] > 0 ? o.importance[i] : Math.max(1, CROPS[i].weight);
         refresh();
     }
 
@@ -164,7 +169,7 @@ final class Advisor extends JPanel {
         bg(0, 0, W, 36, SUB);
         image(RANARR, 9, 8);
         text("Iron Herb", 34, 0, 98, 36, -16, TEXT, 2);
-        text("1.1", 121, 1, 28, 36, -10, MUTED, 2);
+        text("1.5.1", 121, 1, 40, 36, -10, MUTED, 2);
         text(o.tr ? "TR" : "EN", 167, 0, 43, 36, -11, GREEN, 0);
         action(
                 "TR / EN",
@@ -196,8 +201,7 @@ final class Advisor extends JPanel {
                     GOLD,
                     0);
             y += 40;
-        } else if (tab == 0)
-            current(plan(stock, o, farm, run.estimate(farm), new int[N], o.patches));
+        } else if (tab == 0) current(run.preview(stock, o, farm));
         else details();
         setPreferredSize(new Dimension(W, y + 8));
         revalidate();
@@ -227,8 +231,29 @@ final class Advisor extends JPanel {
                 String amount =
                         left == 0 ? "✓" : locked ? tr("Left ", "Kalan ") + left : left + " ×";
                 text(amount, 147, y, 52, 39, locked && left > 0 ? -12 : -15, ink, 4);
+                JLabel why = new JLabel();
+                why.setName("Why " + CROPS[i].name);
+                why.setBounds(6, y, W - 12, 39);
+                why.setToolTipText(reason(i, p));
+                why.addMouseListener(popupListener());
+                add(why, 0);
                 y += 40;
                 shown++;
+                int need = stock.neededFromVault(i, left);
+                if (need > 0) {
+                    text(
+                            tr(
+                                    "Take " + need + " from Seed Vault",
+                                    "Seed Vault’tan " + need + " al"),
+                            36,
+                            y,
+                            157,
+                            18,
+                            11,
+                            GREEN,
+                            2);
+                    y += 20;
+                }
                 if (safe[i] > 0 && left > 0) {
                     text(
                             tr("Protected patch × ", "Korumalı patch × ") + Math.min(safe[i], left),
@@ -304,19 +329,133 @@ final class Advisor extends JPanel {
         if (p.hint >= 0 && !locked) {
             y += 7;
             bg(6, y, W - 12, 29, new Color(0x38332d));
-            text(
-                    tr("Look out for ", "Denk gelirsen al · ")
-                            + CROPS[p.hint].name
-                            + tr(" seeds", " seed"),
-                    10,
-                    y,
-                    193,
-                    29,
-                    11,
-                    GOLD,
-                    0);
+            JLabel hint =
+                    text(
+                            tr("Look out for ", "Denk gelirsen al · ")
+                                    + CROPS[p.hint].name
+                                    + tr(" seeds", " seed"),
+                            10,
+                            y,
+                            193,
+                            29,
+                            11,
+                            GOLD,
+                            0);
+            hint.setToolTipText(
+                    tr(
+                                    "With one seed, the plan would include this herb at patch ",
+                                    "Bir tohumun olsaydı plan bu otu şu patch için seçerdi · ")
+                            + p.hintPatch);
             y += 31;
         }
+    }
+
+    private String number(double n) {
+        return String.format(
+                o.tr ? java.util.Locale.forLanguageTag("tr") : java.util.Locale.ROOT, "%.1f", n);
+    }
+
+    private String duration(Stock source, int i) {
+        double rate = source.usage.rate(i);
+        if (rate == 0) return "—";
+        double d = source.readyDoses(i) / rate;
+        if (d > 999) return "999+";
+        return d > 0 && d < 0.1 ? tr("<0.1", "<0,1") : number(d);
+    }
+
+    private String reason(int i, Plan p) {
+        Options settings = o;
+        Stock source = stock;
+        StringBuilder tip = new StringBuilder("<html><b>").append(CROPS[i].name).append("</b> · ");
+        if (run.active()) {
+            tip.append(tr("Locked plan", "Sabit plan"))
+                    .append("<br>")
+                    .append(run.done[i])
+                    .append(" / ")
+                    .append(run.goal[i])
+                    .append(tr(" planted", " ekildi"))
+                    .append("<br>");
+            if (run.decision != null && run.decision.plan.firstPatch[i] > 0) {
+                settings = run.decision.options;
+                source = run.decision.stock;
+                p = run.decision.plan;
+                tip.append(tr("At planning time", "Plan yapılırken")).append("<br>");
+            } else tip.append(tr("Current supply", "Güncel stok"));
+        } else tip.append(tr("Why this herb?", "Neden bu ot?")).append("<br>");
+        if (!run.active() || (run.decision != null && run.decision.plan.firstPatch[i] > 0)) {
+            Priority points = p.reasons[i];
+            if (p.eligible == 1)
+                tip.append(tr("Only eligible seed in stock", "Ekilebilen tek tohum"));
+            else if (points != null)
+                tip.append(tr("First chosen for patch ", "İlk seçildiği patch ") + p.firstPatch[i]);
+            else if (p.firstPatch[i] == 1)
+                tip.append(tr("Lowest supply after weighting", "Önceliğe göre stoğu en düşük ot"));
+            else
+                tip.append(
+                        tr("Next lowest supply at patch ", "En düşük stoğa geçtiği patch ")
+                                + p.firstPatch[i]);
+            if (p.expected[i] > 0)
+                tip.append("<br>")
+                        .append(tr("Growing · est. +", "Ekili · tahmini +"))
+                        .append(number(p.expected[i]))
+                        .append(tr(" herbs", " ot"));
+            if (points != null) {
+                tip.append("<br><b>Smart · ")
+                        .append(number(points.total()))
+                        .append("/100</b>")
+                        .append("<br>")
+                        .append(tr("Low stock ", "Stok ihtiyacı "))
+                        .append(number(points.stock))
+                        .append("/40")
+                        .append("<br>")
+                        .append(tr("Long-term priority ", "Uzun vadeli önem "))
+                        .append(number(points.future))
+                        .append("/35")
+                        .append("<br>")
+                        .append(tr("Consumption ", "Tüketim "))
+                        .append(number(points.usage))
+                        .append("/25");
+                if (points.usage == 0) tip.append(tr(" · Learning", " · Veri bekliyor"));
+                if (points.reduction > 0)
+                    tip.append("<br>")
+                            .append(tr("Stock reduced by ", "Stok puanı "))
+                            .append(number(points.reduction))
+                            .append(tr(" · missing ", " düştü · eksik "))
+                            .append(CROPS[i].second);
+                if (i == AVANTOE && source.usage.totals[N] > 0)
+                    tip.append("<br>").append(tr("Includes stamina", "Stamina dahil"));
+                if ((i == IRIT || i == KWUARM || i == CADANTINE)
+                        && source.usage.totals[TORSTOL] > 0)
+                    tip.append("<br>").append(tr("Includes Super combat", "Super combat dahil"));
+                if (herb < CROPS[i].level)
+                    tip.append("<br>")
+                            .append(tr("Saving for Herblore ", "Hazırlık · Herblore "))
+                            .append(CROPS[i].level);
+            } else
+                tip.append("<br>")
+                        .append(
+                                settings.weighted
+                                        ? tr("Priority ", "Önem ") + settings.importance[i] + "/5"
+                                        : tr("Balanced", "Dengeli"));
+        }
+        tip.append("<br>")
+                .append(source.ot[i])
+                .append(tr(" herbs + ", " ot + "))
+                .append(source.dose[i])
+                .append(tr(" doses", " doz"))
+                .append("<br>")
+                .append(number(source.equivalent(i)))
+                .append(tr(" herb equivalents", " ot eşdeğeri"))
+                .append(" · ")
+                .append(source.seeds[i])
+                .append(tr(" seeds", " tohum"));
+        if (source.usage.rate(i) > 0)
+            tip.append("<br>")
+                    .append(CROPS[i].potion)
+                    .append(" ≈ ")
+                    .append(duration(source, i).replace("<", "&lt;"))
+                    .append(tr(" days", " gün"));
+        return tip.append("</html>").toString();
     }
 
     private String age(long when, boolean cached) {
@@ -423,6 +562,8 @@ final class Advisor extends JPanel {
         dragRows(top, rows);
         text(tr("Herbs", "Ot") + " = grimy + clean + unfinished", 8, y, W - 16, 22, 10, GRAY, 2);
         y += 24;
+        doseDetails();
+        brewDetails();
         if (o.importance[TORSTOL] > 0) {
             header("SUPER COMBAT", stock.dose[TORSTOL] / 4 + " × (4)");
             for (int i : new int[] {IRIT, KWUARM, CADANTINE, TORSTOL}) {
@@ -483,6 +624,190 @@ final class Advisor extends JPanel {
         }
     }
 
+    private void doseDetails() {
+        int[] week = stock.usage.totals;
+        int total = Arrays.stream(week).sum();
+        bg(6, y, W - 12, 27, SUB);
+        text(
+                (showDoses ? "− " : "+ ") + tr("Last 7 days", "Son 7 gün"),
+                11,
+                y,
+                109,
+                27,
+                -11,
+                TEXT,
+                2);
+        String summary =
+                total == 0
+                        ? tr("No records", "Kayıt yok")
+                        : total + tr(total == 1 ? " dose" : " doses", " doz");
+        text(summary, 120, y, 82, 27, -11, total == 0 ? MUTED : GREEN, 4);
+        action(
+                "Dose history",
+                6,
+                y,
+                W - 12,
+                27,
+                () -> {
+                    showDoses = !showDoses;
+                    refresh();
+                });
+        y += 29;
+        if (!showDoses) return;
+        if (total == 0) {
+            text(
+                    tr("No drinks observed yet", "Henüz içilen doz algılanmadı"),
+                    8,
+                    y,
+                    W - 16,
+                    23,
+                    11,
+                    GRAY,
+                    0);
+            y += 23;
+            return;
+        }
+        Integer[] order = new Integer[week.length];
+        for (int i = 0; i < week.length; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> Integer.compare(week[b], week[a]));
+        text(tr("Potion", "İksir"), 9, y, 90, 20, 10, MUTED, 2);
+        text(tr("Used", "Doz"), 100, y, 31, 20, 10, MUTED, 4);
+        text(tr("/day", "/gün"), 132, y, 34, 20, 10, MUTED, 4);
+        text(tr("Days", "Gün"), 168, y, 36, 20, 10, MUTED, 4);
+        y += 21;
+        boolean learning = false;
+        for (int i : order)
+            if (week[i] > 0) {
+                double rate = stock.usage.rate(i);
+                learning |= rate == 0;
+                text(DoseHistory.name(i), 9, y, 90, 22, 11, TEXT, 2);
+                text("" + week[i], 100, y, 31, 22, 11, GRAY, 4);
+                text(rate == 0 ? "—" : number(rate), 132, y, 34, 22, 11, GRAY, 4);
+                text(
+                        duration(stock, i),
+                        168,
+                        y,
+                        36,
+                        22,
+                        -11,
+                        rate == 0 ? MUTED : stock.readyDoses(i) < 3 * rate ? GOLD : GREEN,
+                        4);
+                y += 22;
+            }
+        text(
+                tr("Est. days from ready doses only", "Hazır dozlarla tahmini gün"),
+                8,
+                y,
+                W - 16,
+                21,
+                10,
+                MUTED,
+                0);
+        y += 21;
+        if (!learning) return;
+        text(
+                tr("— Needs 4 doses over 2+ days", "— En az 2 günde 4 doz gerekli"),
+                8,
+                y,
+                W - 16,
+                18,
+                10,
+                MUTED,
+                0);
+        y += 20;
+    }
+
+    private void brewDetails() {
+        Brewing b = new Brewing(stock, o, herb);
+        bg(6, y, W - 12, 27, SUB);
+        text(
+                (showBrewing ? "− " : "+ ") + tr("Ready to brew", "Üretilebilir"),
+                11,
+                y,
+                139,
+                27,
+                -11,
+                TEXT,
+                2);
+        text("" + b.total, 151, y, 51, 27, -11, b.total == 0 ? MUTED : GREEN, 4);
+        action(
+                "Ready to brew",
+                6,
+                y,
+                W - 12,
+                27,
+                () -> {
+                    showBrewing = !showBrewing;
+                    refresh();
+                });
+        y += 29;
+        if (!showBrewing) return;
+        if (cachedBank) {
+            text(
+                    tr(
+                            "Open bank to refresh ingredients",
+                            "Malzemeleri güncellemek için bankayı aç"),
+                    8,
+                    y,
+                    W - 16,
+                    20,
+                    10,
+                    GOLD,
+                    0);
+            y += 20;
+        }
+        for (int i : o.stockRows())
+            if (b.potions[i] > 0) {
+                pair(CROPS[i].potion, "+" + b.potions[i] + (i == TORSTOL ? " (4)" : " (3)"), GREEN);
+                if (b.grind[i] > 0) {
+                    String raw =
+                            i == TOAD
+                                    ? "Bird nest"
+                                    : i == 7
+                                            ? "Blue dragon scale"
+                                            : i == 9 ? "Chocolate bar" : "Unicorn horn";
+                    text(
+                            tr("Grind ", "Öğüt · ") + b.grind[i] + " × " + raw,
+                            13,
+                            y,
+                            W - 23,
+                            18,
+                            10,
+                            GOLD,
+                            2);
+                    y += 18;
+                }
+            }
+        if (b.total == 0) {
+            text(tr("No potions ready", "Hazır malzeme yok"), 8, y, W - 16, 22, 11, GRAY, 0);
+            y += 22;
+        }
+        if (b.shortOfWater) {
+            text(
+                    tr("Limited by vials of water", "Su dolu vial yetersiz"),
+                    8,
+                    y,
+                    W - 16,
+                    20,
+                    11,
+                    GOLD,
+                    0);
+            y += 20;
+        }
+        text(
+                tr(
+                        "After prep · shared items used once",
+                        "Hazırlık dahil · ortak malzeme tek sayılır"),
+                6,
+                y,
+                W - 12,
+                20,
+                10,
+                MUTED,
+                0);
+        y += 22;
+    }
+
     private void step(
             String label, int value, int low, int high, java.util.function.IntConsumer update) {
         text(label, 9, y, 109, 26, 12, TEXT, 2);
@@ -520,7 +845,9 @@ final class Advisor extends JPanel {
             int x = 7 + n * 100;
             bg(x, y, 99, 27, selected ? new Color(0x37554e) : SUB);
             text(
-                    weighted ? tr("Weighted", "Ağırlıklı") : tr("Balanced", "Dengeli"),
+                    o.smart
+                            ? (weighted ? tr("Custom", "Özel") : tr("Default", "Varsayılan"))
+                            : weighted ? tr("Weighted", "Ağırlıklı") : tr("Balanced", "Dengeli"),
                     x,
                     y,
                     99,
@@ -539,7 +866,42 @@ final class Advisor extends JPanel {
                         changed();
                     });
         }
-        y += 35;
+        y += 31;
+        bg(7, y, 199, 26, o.smart ? new Color(0x324540) : SUB);
+        text(tr("Smart priority", "Akıllı öncelik"), 13, y, 134, 26, -11, TEXT, 2);
+        text(
+                o.smart ? tr("On", "Açık") : tr("Off", "Kapalı"),
+                145,
+                y,
+                53,
+                26,
+                -11,
+                o.smart ? GREEN : MUTED,
+                4);
+        action(
+                "Smart priority",
+                7,
+                y,
+                199,
+                26,
+                () -> {
+                    o.smart = !o.smart;
+                    changed();
+                });
+        y += 27;
+        if (o.smart) {
+            text(
+                    tr("Stock 40 · Priority 35 · Usage 25", "Stok 40 · Önem 35 · Tüketim 25"),
+                    8,
+                    y,
+                    W - 16,
+                    20,
+                    10,
+                    GRAY,
+                    0);
+            y += 20;
+        }
+        y += 4;
         step(
                 tr("Patches", "Patch sayısı"),
                 o.patches,
@@ -575,7 +937,12 @@ final class Advisor extends JPanel {
                     });
             for (int j = 1; j <= 5; j++) {
                 int x = 124 + (j - 1) * 16;
-                bg(x, y + 8, 13, 9, j <= rank ? (o.weighted ? GOLD : MUTED) : EDGE);
+                bg(
+                        x,
+                        y + 8,
+                        13,
+                        9,
+                        j <= (o.smart ? o.rank(i) : rank) ? (o.weighted ? GOLD : MUTED) : EDGE);
                 int score = j;
                 action(
                         CROPS[i].name + " " + score,
@@ -584,6 +951,7 @@ final class Advisor extends JPanel {
                         16,
                         25,
                         () -> {
+                            if (o.smart) o.weighted = true;
                             remembered[i] = score;
                             o.importance[i] = score;
                             changed();
@@ -592,7 +960,7 @@ final class Advisor extends JPanel {
             y += 25;
         }
         text(
-                o.weighted
+                o.weighted || o.smart
                         ? tr("Click bars to set priority", "Öncelik için çubuklara tıkla")
                         : tr("Equal priority for enabled herbs", "Seçili herb’lerin önemi eşit"),
                 8,
